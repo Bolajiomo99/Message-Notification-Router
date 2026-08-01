@@ -36,6 +36,11 @@ def ocr_image(path: str) -> str:
     try:
         import pytesseract
         from PIL import Image
+        try:
+            import pillow_avif  # noqa: F401  -- registers AVIF decoder with PIL;
+            # some source files are AVIF despite a .jpg extension.
+        except Exception:
+            pass
         text = pytesseract.image_to_string(Image.open(path))
         return " ".join(text.split())
     except Exception as e:

@@ -16,7 +16,9 @@ import csv
 import os
 import sys
 
+
 sys.path.insert(0, os.path.dirname(__file__))
+
 
 from router.data_loader import Dataset
 from router.media import ocr_image, transcribe_voice

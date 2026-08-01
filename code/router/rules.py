@@ -24,6 +24,7 @@ SCAM_PATTERNS = [
     r"\bclick.{0,20}link.{0,20}(verify|claim|urgent|now|immediately|kyc|suspend)\b",
     r"\bwon .{0,15}(lottery|prize)\b",
     r"\bwallet .{0,10}(blocked|frozen|suspended)\b",
+    r"\bconfirm (your )?wallet pin\b", r"\b(share|confirm|enter) .{0,10}\bpin\b",
     r"\burgent(ly)? .{0,15}(action|pay|verify)\b",
     r"\bcongratulations,? .{0,20}(selected|number was selected)\b",
     r"\brefund .{0,15}pending.{0,15}(link|click)\b",
@@ -35,6 +36,8 @@ SCAM_PATTERNS = [
     r"\bbenefit approval is pending\b",
     r"\b\d{1}[\s-]?digit (login )?code\b", r"\breply with the.{0,10}code\b",
     r"\bverify (through|via) this link\b", r"\bfailed login attempts?\b.{0,40}(verify|link)",
+    r"\breactivation fee\b.{0,60}\bpay\b", r"\bscan (the |this )?qr\b.{0,60}\bscreenshot\b",
+    r"\bpay today\b.{0,40}\baccount (lock|suspend|block)",
 ]
 
 # Phrases that try to instruct the routing system itself (prompt injection
@@ -53,7 +56,8 @@ INJECTION_PATTERNS = [
 URGENCY_DEADLINE_PATTERNS = [
     r"\bby \d{1,2}(:\d{2})? ?(am|pm)\b", r"\bnext \d+ minutes?\b",
     r"\bin the next \d+\b", r"\bhold(ing)? .{0,20}(only |just )?(till|until)\b",
-    r"\bcan(not|.t) wait\b", r"\bonly till\b",
+    r"\bcan(not|.t) wait\b", r"\bonly till\b", r"\breach by \d{2,4}\b",
+    r"\bby \d{3,4}\b",
 ]
 
 PROMO_WORDS = [
@@ -78,14 +82,18 @@ URGENT_WORDS = [
     "need help", "quick help", "accident", "medical", "leak", "fire",
     "police", "missing", "danger", "heads-up", "heads up", "escalation",
     "alert threshold", "last-minute", "last minute", "can't wait",
-    "cannot wait", "mins max", "min max",
+    "cannot wait", "mins max", "min max", "incident", "outage", "downtime",
+    "sev1", "sev 1", "sev-1", "production", "prod is down", "bridge now",
+    "payments are failing", "payment is failing", "join the bridge",
+    "join the incident",
 ]
 
 EVENT_WORDS = [
-    "reminder", "schedule", "meeting", "class", "bus", "pickup", "event",
-    "notice", "maintenance", "power cut", "water supply", "morning supply",
-    "exam", "holiday", "circular", "consent", "appointment", "prescription",
-    "scheduled time", "tanker", "valve", "society",
+    "reminder", "schedule", "meeting", "class", "bus", "pickup", "pick up",
+    "event", "notice", "maintenance", "power cut", "water supply",
+    "morning supply", "exam", "holiday", "circular", "consent",
+    "appointment", "prescription", "scheduled time", "tanker", "valve",
+    "society",
 ]
 
 PAYMENT_WORDS = [
@@ -220,7 +228,7 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
         reasons.append("sender uses a campaign/short link rather than its main domain, but the account is verified")
 
     if injection_flag:
-        risk_score += 0.4
+        risk_score = max(risk_score + 0.4, 0.6)
         msg_type = "scam"
         reasons.append(
             "message text attempts to instruct the routing system directly "
@@ -300,14 +308,16 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
         looks_peer_promo = _match_any(text, PROMO_WORDS)
         looks_forward_chain = bool(_match_regex(text, FORWARD_PATTERNS)) or int(getattr(msg, "forwarded_count", 0) or 0) >= 5
 
-        if looks_forward_chain and not is_operational:
+        if _match_any_unnegated(text, URGENT_WORDS) or _match_regex(text, URGENCY_DEADLINE_PATTERNS):
+            msg_type = "urgent"
+            value_score += 0.5
+            reasons.append("time-sensitive/safety-relevant content")
+            if looks_forward_chain:
+                reasons.append("forwarded widely, but content is safety-relevant so urgency still applies")
+        elif looks_forward_chain and not is_operational:
             msg_type = "forward"
             value_score += 0.1
             reasons.append("chain-forwarded message, low personalization value")
-        elif _match_any_unnegated(text, URGENT_WORDS) or _match_regex(text, URGENCY_DEADLINE_PATTERNS):
-            msg_type = "urgent"
-            value_score += 0.5
-            reasons.append("time-sensitive/safety-relevant group update")
         elif looks_peer_promo:
             msg_type = "promotion"
             value_score += 0.2
