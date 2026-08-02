@@ -65,6 +65,8 @@ PROMO_WORDS = [
     "buy now", "limited time", "shop now", "clearance", "cashback",
     "selling", "for sale", "dm if interested", "per person", "itinerary",
     "starting at", "starts at", "starts from", "book now", "book your",
+    "prime day", "exclusive", "hurry", "grab ", "lowest price",
+    "shopping offer", "extra discount", "upto", "save up to", "save on",
 ]
 
 FORWARD_PATTERNS = [
@@ -85,7 +87,8 @@ URGENT_WORDS = [
     "cannot wait", "mins max", "min max", "incident", "outage", "downtime",
     "sev1", "sev 1", "sev-1", "production", "prod is down", "bridge now",
     "payments are failing", "payment is failing", "join the bridge",
-    "join the incident",
+    "join the incident", "call now", "call me now", "come now", "right away",
+    "please call now", "clinic",
 ]
 
 EVENT_WORDS = [
@@ -93,8 +96,24 @@ EVENT_WORDS = [
     "event", "notice", "maintenance", "power cut", "water supply",
     "morning supply", "exam", "holiday", "circular", "consent",
     "appointment", "prescription", "scheduled time", "tanker", "valve",
-    "society",
+    "society", "cultural", "form", "registration", "field trip",
 ]
+
+# Operational words that indicate a scheduled/infrastructure event rather
+# than a personal emergency, even when URGENT_WORDS also match.
+OPERATIONAL_WORDS = [
+    "tanker", "valve", "supply", "maintenance", "circular", "notice",
+    "society", "power cut", "water supply", "bus", "schedule",
+]
+
+# Detects a direct personal-action command with "now" — "pls fill water
+# now", "come online now" — signals personal urgency even in operational
+# messages, tipping event → urgent.
+PERSONAL_ACTION_IMPERATIVE = re.compile(
+    r"(?:pls|please|kindly)\s+\w+.*?\bnow\b"
+    r"|\b(?:fill|come|go|call|check|rush|run|bring|send|grab|head|hurry|move)\b.{0,30}\bnow\b",
+    re.IGNORECASE,
+)
 
 PAYMENT_WORDS = [
     "invoice", "payment", "due", "bill", "emi", "premium", "balance",
@@ -105,6 +124,12 @@ PAYMENT_WORDS = [
 def _match_any(text, words):
     t = text.lower()
     return any(w in t for w in words)
+
+
+def _count_matches(text, words):
+    """Count how many distinct keyword hits from a word list appear in text."""
+    t = text.lower()
+    return sum(1 for w in words if w in t)
 
 
 def _match_regex(text, patterns):
@@ -217,12 +242,14 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
 
     if scam_hits or domain_mismatch:
         risk_score += 0.5 + 0.1 * len(scam_hits)
-        msg_type = "scam"
-        reasons.append(
-            "message contains phishing/OTP-fee pressure language"
-            if scam_hits else
-            "sender domain does not match the business's official domain"
-        )
+        # Domain mismatch alone (no scam content patterns) is suspicious
+        # but more likely spam than an active scam/phishing attempt.
+        if scam_hits:
+            msg_type = "scam"
+            reasons.append("message contains phishing/OTP-fee pressure language")
+        else:
+            msg_type = "spam"
+            reasons.append("sender domain does not match the business's official domain")
 
     if domain_mismatch_minor and not (scam_hits or domain_mismatch):
         reasons.append("sender uses a campaign/short link rather than its main domain, but the account is verified")
@@ -241,7 +268,8 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
 
     if risk_score >= 0.5:
         action = "mute"
-        message_type = "scam"
+        # Preserve the msg_type set above (scam or spam)
+        message_type = msg_type if msg_type in ("scam", "spam") else "scam"
         confidence = min(0.95, 0.6 + risk_score / 2)
         reasons = list(dict.fromkeys(reasons))
         reason = "Muted: " + "; ".join(reasons) + ". Muted regardless of usual engagement due to safety risk."
@@ -270,22 +298,48 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
             action, message_type, confidence = "mute", "promotion", 0.82
             return _result(action, message_type, "Muted: " + "; ".join(reasons), confidence, evidence_ids)
 
+        # Fix 9: Business with no user history + promotional content → mute
+        if looks_promo and hist is None:
+            reasons.append("unsolicited promotional message from a business with no prior user relationship")
+            action, message_type, confidence = "mute", "promotion", 0.78
+            return _result(action, message_type, "Muted: " + "; ".join(reasons), confidence, evidence_ids)
+
         if looks_payment and has_recent_relationship:
             value_score += 0.5
             msg_type = "payment" if "payment" in text.lower() or "due" in text.lower() or "invoice" in text.lower() else "business_update"
             reasons.append("user has an active relationship with this verified business (recent orders/activity)")
         elif _match_any(text, EVENT_WORDS):
             msg_type = "event"
-            value_score += 0.45
-            reasons.append("business message about a scheduled appointment/event")
+            # Fix 5: Business event/appointment with active relationship → notify
+            if has_recent_relationship:
+                value_score += 0.55
+                reasons.append("business message about a scheduled appointment/event; user has an active relationship")
+            else:
+                value_score += 0.45
+                reasons.append("business message about a scheduled appointment/event")
         elif looks_promo:
             msg_type = "promotion"
             value_score += 0.25 if hist is not None and bool(hist.allows_promotions) else 0.1
             reasons.append("promotional business message" + (", user allows promotions" if hist is not None and bool(hist.allows_promotions) else ""))
         else:
-            msg_type = "business_update"
-            value_score += 0.3
-            reasons.append("routine business account update")
+            # Fix 10: Spam vs scam — business voice/text with no phishing
+            # language but telemarketing tone and no user relationship.
+            # Only classify as spam for voice-only messages (telemarketing calls);
+            # text/image-based business messages without history are still
+            # plausibly legitimate (e.g. safety advisories, account notices).
+            media_type_val = str(getattr(msg, "media_type", "") or "")
+            if hist is None and not has_recent_relationship and media_type_val == "voice":
+                msg_type = "spam"
+                value_score -= 0.1
+                reasons.append("unsolicited business voice message (telemarketing) with no prior user relationship")
+            elif hist is None and not has_recent_relationship:
+                msg_type = "business_update"
+                value_score += 0.15
+                reasons.append("business message from an account with no prior user relationship")
+            else:
+                msg_type = "business_update"
+                value_score += 0.3
+                reasons.append("routine business account update")
 
     # ---- 3. Group personalization ---------------------------------------
     direct_mention = False
@@ -301,40 +355,81 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
         direct_mention = has_at_mention and (_match_any_unnegated(text, URGENT_WORDS + EVENT_WORDS) or True)
 
         if has_at_mention:
-            value_score += 0.3
+            # Fix 4: Boost @-mention + personal ask
+            value_score += 0.35
             reasons.append("directly @-mentions the user, personal ask within the group")
 
         is_operational = _match_any(text, ["circular", "notice", "maintenance", "schedule", "society", "consent"])
         looks_peer_promo = _match_any(text, PROMO_WORDS)
         looks_forward_chain = bool(_match_regex(text, FORWARD_PATTERNS)) or int(getattr(msg, "forwarded_count", 0) or 0) >= 5
+        has_urgent = _match_any_unnegated(text, URGENT_WORDS) or bool(_match_regex(text, URGENCY_DEADLINE_PATTERNS))
+        has_event = _match_any(text, EVENT_WORDS)
+        has_greeting = _match_any_unnegated(text, GREETING_WORDS)
+        promo_count = _count_matches(text, PROMO_WORDS)
+        event_count = _count_matches(text, EVENT_WORDS)
+        group_type = grp.group_type if grp is not None else ""
 
-        if _match_any_unnegated(text, URGENT_WORDS) or _match_regex(text, URGENCY_DEADLINE_PATTERNS):
+        # When both urgent and event keywords match and the context is
+        # operational/infrastructure, classify as event (scheduled notice)
+        # rather than urgent — UNLESS the message contains a personal
+        # action imperative ("pls fill ... now") which makes it urgent.
+        if has_urgent and _match_any(text, OPERATIONAL_WORDS) and has_event and not PERSONAL_ACTION_IMPERATIVE.search(text):
+            msg_type = "event"
+            value_score += 0.5
+            reasons.append("operational/event notice with time-sensitive content")
+            if looks_forward_chain:
+                reasons.append("forwarded widely, but content is safety-relevant so urgency still applies")
+        elif has_urgent:
             msg_type = "urgent"
             value_score += 0.5
             reasons.append("time-sensitive/safety-relevant content")
             if looks_forward_chain:
                 reasons.append("forwarded widely, but content is safety-relevant so urgency still applies")
+        # Fix 2: Check greeting BEFORE forward so forwarded greetings are
+        # typed as greeting, not forward
+        elif has_greeting:
+            msg_type = "greeting"
+            value_score += 0.12
+            reasons.append("generic greeting message")
         elif looks_forward_chain and not is_operational:
             msg_type = "forward"
             value_score += 0.1
             reasons.append("chain-forwarded message, low personalization value")
-        elif looks_peer_promo:
+        # Fix 3: When both promo and event words match, prefer whichever
+        # has more keyword hits
+        elif looks_peer_promo and has_event and promo_count >= event_count:
+            msg_type = "promotion"
+            value_score += 0.2
+            reasons.append("peer resale/promotional post in the group")
+        elif looks_peer_promo and not has_event:
             msg_type = "promotion"
             value_score += 0.2
             reasons.append("peer resale/promotional post in the group")
         elif has_at_mention and not is_operational:
             msg_type = "personal"
+            value_score += 0.2
             reasons.append("casual direct ask to the user within the group")
-        elif _match_any(text, EVENT_WORDS):
-            msg_type = "event"
-            value_score += 0.4
-            reasons.append("operational/event notice from the group")
-        elif _match_any_unnegated(text, GREETING_WORDS):
-            msg_type = "greeting"
-            value_score += 0.05
-            reasons.append("generic greeting message")
+        elif has_event:
+            # In marketplace/resale groups, "pickup" is part of a sale, not
+            # a scheduled event — classify as promotion instead.
+            if group_type == "marketplace":
+                msg_type = "promotion"
+                value_score += 0.2
+                reasons.append("marketplace group listing/post")
+            else:
+                msg_type = "event"
+                value_score += 0.4
+                reasons.append("operational/event notice from the group")
+            # Fix 11: School/admin group events → boost to notify
+            if group_type == "school_group":
+                value_score += 0.15
+                reasons.append("school group operational message — likely actionable for parents")
         else:
-            msg_type = "personal" if grp is not None and grp.group_type == "family" else "unknown"
+            # Fix 12: Casual group chat defaults to personal, not unknown
+            if group_type == "marketplace":
+                msg_type = "promotion"
+            else:
+                msg_type = "personal"
             value_score += 0.15
 
         if group_muted:
@@ -347,6 +442,13 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
 
     # ---- 4. Personal 1:1 messages ---------------------------------------
     if is_personal:
+        # Fix 8: Check if the sender has any prior history with the user
+        sender_id = getattr(msg, "sender_user_id", None)
+        has_sender_history = (
+            isinstance(sender_id, str)
+            and len(ds.history_by_user_sender.get((msg.user_id, sender_id), [])) > 0
+        )
+
         if _match_any_unnegated(text, URGENT_WORDS) or _match_regex(text, URGENCY_DEADLINE_PATTERNS):
             msg_type = "urgent"
             value_score += 0.6
@@ -359,10 +461,15 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
             msg_type = "payment"
             value_score += 0.4
             reasons.append("personal message about a payment/bill")
-        else:
+        elif has_sender_history:
             msg_type = "personal"
             value_score += 0.35
             reasons.append("direct personal message")
+        else:
+            # Unfamiliar sender with no prior history → unknown
+            msg_type = "unknown"
+            value_score += 0.2
+            reasons.append("message from an unfamiliar sender with no prior history")
 
     # ---- 4b. Concrete short deadline -> raises time-sensitivity ----------
     # Catches operational asks that don't hit a keyword list but do have a
@@ -395,7 +502,12 @@ def route(ds, msg, full_text, evidence_ids, evidence_rows):
         reasons.append("user has reported similar messages before")
 
     if ignored_count >= 2:
-        value_score -= 0.3
+        # Fix 6: Soften fatigue penalty for greetings — they're annoying
+        # but not worth muting unless the user explicitly reported them.
+        if msg_type == "greeting":
+            value_score -= 0.05
+        else:
+            value_score -= 0.3
         reasons.append("user has dismissed/muted similar messages recently")
 
     # ---- 6. Do-not-disturb window ---------------------------------------
